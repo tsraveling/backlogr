@@ -38,10 +38,10 @@ func hoursText(hours float64) string {
 	return strconv.FormatFloat(hours, 'f', -1, 64) + "h"
 }
 
-func listGames(games []game, skips map[int]bool, opt options) error {
-	p := pool(games, skips, opt.thresholdMins)
+func listGames(games []game, skips map[int]bool, opt options, meta map[int]storeMeta) error {
+	p := pool(games, skips, opt, meta)
 	if opt.drawdeck != "" {
-		return writeDeck(opt.drawdeck, p, opt.thresholdHours, excludedSkips(games, skips, opt.thresholdMins))
+		return writeDeck(opt.drawdeck, p, opt, excludedSkips(games, skips, opt, meta))
 	}
 	return printList(p, opt.format)
 }
@@ -74,10 +74,10 @@ func printList(games []game, format string) error {
 }
 
 // owned games that would have qualified but are skipped
-func excludedSkips(games []game, skips map[int]bool, thresholdMins int) int {
+func excludedSkips(games []game, skips map[int]bool, opt options, meta map[int]storeMeta) int {
 	n := 0
 	for _, g := range games {
-		if skips[g.AppID] && qualifies(g, thresholdMins) {
+		if skips[g.AppID] && qualifies(g, opt.thresholdMins) && opt.storeMatch(meta[g.AppID]) {
 			n++
 		}
 	}
@@ -111,7 +111,7 @@ func checkedTitles(path string) (map[string]bool, error) {
 
 // rewrites path as a drawdeck, carrying every checked title through even when
 // it no longer qualifies
-func writeDeck(path string, games []game, thresholdHours float64, excluded int) error {
+func writeDeck(path string, games []game, opt options, excluded int) error {
 	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return err
 	}
@@ -153,7 +153,7 @@ func writeDeck(path string, games []game, thresholdHours float64, excluded int) 
 	})
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n\n%s\n\n", deckTitle, thresholdLine(thresholdHours, excluded))
+	fmt.Fprintf(&b, "%s\n\n%s\n\n", deckTitle, thresholdLine(opt, excluded))
 	for _, it := range items {
 		box := "- [ ] "
 		if it.checked {
@@ -169,10 +169,13 @@ func writeDeck(path string, games []game, thresholdHours float64, excluded int) 
 	return nil
 }
 
-func thresholdLine(hours float64, excluded int) string {
+func thresholdLine(opt options, excluded int) string {
 	s := "Threshold: unplayed"
-	if hours > 0 {
-		s = "Threshold: " + hoursText(hours)
+	if opt.thresholdHours > 0 {
+		s = "Threshold: " + hoursText(opt.thresholdHours)
+	}
+	if f := opt.filters(); len(f) > 0 {
+		s += ". Filters: " + strings.Join(f, ", ")
 	}
 	switch {
 	case excluded == 1:

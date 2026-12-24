@@ -317,14 +317,56 @@ type options struct {
 	format         string
 	thresholdHours float64
 	thresholdMins  int
+	mac            bool
+	deck           string
 }
+
+const (
+	deckFilterVerified = "verified"
+	deckFilterPlayable = "playable"
+)
+
+var validDeckFilters = []string{deckFilterVerified, deckFilterPlayable}
 
 // true when we are printing or writing the pool instead of drawing from it
 func (o options) listing() bool { return o.list || o.drawdeck != "" }
 
+// true when the pool is narrowed by Steam store data
+func (o options) storeFiltering() bool { return o.mac || o.deck != "" }
+
+// whether one game's store data passes --mac and --deck. Games the store does
+// not know fail both, since we cannot tell that they match.
+func (o options) storeMatch(m storeMeta) bool {
+	if o.mac && !m.Mac {
+		return false
+	}
+	switch o.deck {
+	case deckFilterVerified:
+		return m.Deck == deckVerified
+	case deckFilterPlayable:
+		return m.Deck >= deckPlayable
+	}
+	return true
+}
+
+// the active store filters, as words: "mac", "deck verified"
+func (o options) filters() []string {
+	var out []string
+	if o.mac {
+		out = append(out, "mac")
+	}
+	if o.deck != "" {
+		out = append(out, "deck "+o.deck)
+	}
+	return out
+}
+
 func (o options) validate() error {
 	if o.thresholdHours < 0 {
 		return fmt.Errorf("--threshold cannot be negative")
+	}
+	if o.deck != "" && !slices.Contains(validDeckFilters, o.deck) {
+		return fmt.Errorf("unknown --deck %q (valid: %s)", o.deck, strings.Join(validDeckFilters, ", "))
 	}
 	if !slices.Contains(validFormats, o.format) {
 		return fmt.Errorf("unknown --format %q (valid: %s)", o.format, strings.Join(validFormats, ", "))
@@ -356,9 +398,12 @@ func main() {
 	flag.StringVar(&opt.format, "format", formatPlain, "list format: plain, md-checklist, csv, tsv")
 	flag.StringVar(&opt.format, "f", formatPlain, "shorthand for --format")
 	flag.StringVar(&opt.drawdeck, "drawdeck", "", "write the matching games to a drawdeck markdown file")
+	flag.BoolVar(&opt.mac, "mac", false, "only consider games with a macOS build")
+	flag.StringVar(&opt.deck, "deck", "", "only consider games with this Steam Deck rating: verified, playable")
 	flag.Parse()
 
 	opt.skip = *skip
+	opt.deck = strings.ToLower(strings.TrimSpace(opt.deck))
 	if err := opt.validate(); err != nil {
 		log.Fatal(ErrorStyle.Render(err.Error()))
 	}
@@ -497,8 +542,13 @@ func report(apiKey, steamID string, opt options) error {
 	}
 	skips := loadSkips()
 
+	meta, err := storeData(games, opt)
+	if err != nil {
+		return err
+	}
+
 	if opt.listing() {
-		return listGames(games, skips, opt)
+		return listGames(games, skips, opt, meta)
 	}
 
 	cur := loadCurrent()
@@ -527,9 +577,9 @@ func report(apiKey, steamID string, opt options) error {
 
 	for {
 		if cur == nil {
-			candidates := pool(games, skips, opt.thresholdMins)
+			candidates := pool(games, skips, opt, meta)
 			if len(candidates) == 0 {
-				return noneLeft(len(games), len(skips), opt.thresholdHours)
+				return noneLeft(len(games), len(skips), opt)
 			}
 			pick := candidates[rand.IntN(len(candidates))]
 			if opt.sequential {
@@ -546,7 +596,7 @@ func report(apiKey, steamID string, opt options) error {
 		if played < 0 {
 			played = 0
 		}
-		render(g, played, len(pool(games, skips, opt.thresholdMins)), len(games), len(skips), opt.thresholdHours)
+		render(g, played, len(pool(games, skips, opt, meta)), len(games), len(skips), opt)
 
 		if played == 0 || !waitForNext() {
 			return nil
@@ -563,11 +613,40 @@ func qualifies(g game, thresholdMins int) bool {
 	return g.Playtime < max(thresholdMins, 1)
 }
 
-// every owned game under the threshold that has not been skipped, in library order
-func pool(games []game, skips map[int]bool, thresholdMins int) []game {
+// store data for every game under the threshold, skipped or not, so the skip
+// count stays honest. Nothing is fetched unless a store filter is set.
+func storeData(games []game, opt options) (map[int]storeMeta, error) {
+	if !opt.storeFiltering() {
+		return nil, nil
+	}
+	var ids []int
+	for _, g := range games {
+		if qualifies(g, opt.thresholdMins) {
+			ids = append(ids, g.AppID)
+		}
+	}
+	meta, err := storeMetaFor(ids)
+	if err != nil {
+		return nil, err
+	}
+	unknown := 0
+	for _, id := range ids {
+		if !meta[id].Known {
+			unknown++
+		}
+	}
+	if unknown > 0 {
+		notice(fmt.Sprintf("%d games have no store entry and cannot be filtered; leaving them out", unknown))
+	}
+	return meta, nil
+}
+
+// every owned game under the threshold that has not been skipped and matches
+// the store filters, in library order
+func pool(games []game, skips map[int]bool, opt options, meta map[int]storeMeta) []game {
 	var out []game
 	for _, g := range games {
-		if qualifies(g, thresholdMins) && !skips[g.AppID] {
+		if qualifies(g, opt.thresholdMins) && !skips[g.AppID] && opt.storeMatch(meta[g.AppID]) {
 			out = append(out, g)
 		}
 	}
@@ -581,19 +660,22 @@ func pool(games []game, skips map[int]bool, thresholdMins int) []game {
 	return out
 }
 
-func noneLeft(owned, skipped int, thresholdHours float64) error {
+func noneLeft(owned, skipped int, opt options) error {
 	msg := fmt.Sprintf("No unplayed games left in %d owned. Impressive.", owned)
-	if thresholdHours > 0 {
-		msg = fmt.Sprintf("Nothing under %s left in %d owned.", hoursText(thresholdHours), owned)
+	if opt.thresholdHours > 0 {
+		msg = fmt.Sprintf("Nothing under %s left in %d owned.", hoursText(opt.thresholdHours), owned)
 	}
 	if skipped > 0 {
 		msg = fmt.Sprintf("Nothing left — %d skipped. Run with --reset to start over.", skipped)
+	}
+	if f := opt.filters(); len(f) > 0 {
+		msg += " Filters: " + strings.Join(f, ", ") + "."
 	}
 	fmt.Println(ViewStyle.Render(TitleStyle.Render(msg)))
 	return clearCurrent()
 }
 
-func render(g game, played, matching, owned, skipped int, thresholdHours float64) {
+func render(g game, played, matching, owned, skipped int, opt options) {
 	desc, err := shortDescription(g.AppID)
 	if err != nil {
 		desc = "(no description available)"
@@ -601,9 +683,12 @@ func render(g game, played, matching, owned, skipped int, thresholdHours float64
 
 	meta := MetaStyle.Render(playedText(played)+fmt.Sprintf(" · app %d · ", g.AppID)) +
 		CountStyle.Render(fmt.Sprint(matching)) +
-		MetaStyle.Render(fmt.Sprintf(" %s of %d owned", poolLabel(thresholdHours), owned))
+		MetaStyle.Render(fmt.Sprintf(" %s of %d owned", poolLabel(opt.thresholdHours), owned))
 	if skipped > 0 {
 		meta += MetaStyle.Render(fmt.Sprintf(" · %d skipped", skipped))
+	}
+	if f := opt.filters(); len(f) > 0 {
+		meta += MetaStyle.Render(" · " + strings.Join(f, " · "))
 	}
 
 	fmt.Println(ViewStyle.Render(lipgloss.JoinVertical(lipgloss.Left,
