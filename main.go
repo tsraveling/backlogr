@@ -308,6 +308,22 @@ func cacheSteamID(id string) {
 
 var steamID64Re = regexp.MustCompile(`^\d{17}$`)
 
+// --deck takes a value, but a bare --deck means any Deck-compatible game, so
+// give it one when the next argument is another flag or there is none.
+func bareDeckArgs(args []string) []string {
+	out := make([]string, 0, len(args)+1)
+	for i, a := range args {
+		out = append(out, a)
+		if a != "-deck" && a != "--deck" {
+			continue
+		}
+		if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+			out = append(out, deckFilterAny)
+		}
+	}
+	return out
+}
+
 // everything the run needs beyond credentials
 type options struct {
 	skip           bool
@@ -322,11 +338,13 @@ type options struct {
 }
 
 const (
+	// bare --deck: verified or playable
+	deckFilterAny      = "any"
 	deckFilterVerified = "verified"
 	deckFilterPlayable = "playable"
 )
 
-var validDeckFilters = []string{deckFilterVerified, deckFilterPlayable}
+var validDeckFilters = []string{deckFilterAny, deckFilterVerified, deckFilterPlayable}
 
 // true when we are printing or writing the pool instead of drawing from it
 func (o options) listing() bool { return o.list || o.drawdeck != "" }
@@ -343,7 +361,7 @@ func (o options) storeMatch(m storeMeta) bool {
 	switch o.deck {
 	case deckFilterVerified:
 		return m.Deck == deckVerified
-	case deckFilterPlayable:
+	case deckFilterAny, deckFilterPlayable:
 		return m.Deck >= deckPlayable
 	}
 	return true
@@ -355,7 +373,11 @@ func (o options) filters() []string {
 	if o.mac {
 		out = append(out, "mac")
 	}
-	if o.deck != "" {
+	switch o.deck {
+	case "":
+	case deckFilterAny:
+		out = append(out, "deck")
+	default:
 		out = append(out, "deck "+o.deck)
 	}
 	return out
@@ -399,8 +421,8 @@ func main() {
 	flag.StringVar(&opt.format, "f", formatPlain, "shorthand for --format")
 	flag.StringVar(&opt.drawdeck, "drawdeck", "", "write the matching games to a drawdeck markdown file")
 	flag.BoolVar(&opt.mac, "mac", false, "only consider games with a macOS build")
-	flag.StringVar(&opt.deck, "deck", "", "only consider games with this Steam Deck rating: verified, playable")
-	flag.Parse()
+	flag.StringVar(&opt.deck, "deck", "", "only consider Steam Deck games; optionally verified or playable")
+	flag.CommandLine.Parse(bareDeckArgs(os.Args[1:]))
 
 	opt.skip = *skip
 	opt.deck = strings.ToLower(strings.TrimSpace(opt.deck))
@@ -568,6 +590,25 @@ func report(apiKey, steamID string, opt options) error {
 			}
 			fmt.Println(HelpStyle.Render("skipped " + byID[cur.AppID].Name))
 			skips[cur.AppID] = true
+			cur = nil
+			if err := clearCurrent(); err != nil {
+				return err
+			}
+		}
+	}
+
+	// a pinned game that fails the active filters is no use to this run
+	if cur != nil && opt.storeFiltering() {
+		m, ok := meta[cur.AppID]
+		if !ok {
+			extra, err := storeMetaFor([]int{cur.AppID})
+			if err != nil {
+				return err
+			}
+			m = extra[cur.AppID]
+		}
+		if !opt.storeMatch(m) {
+			notice(byID[cur.AppID].Name + " does not match the filters; drawing another")
 			cur = nil
 			if err := clearCurrent(); err != nil {
 				return err
